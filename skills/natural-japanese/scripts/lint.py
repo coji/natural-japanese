@@ -866,6 +866,172 @@ def _strip_trailing_symbols(morphemes: list) -> list:
     return morphemes[:i]
 
 
+
+# ---------------------------------------------------------------------------
+# 2文の組で見る型(形態素解析を使う)
+# ---------------------------------------------------------------------------
+
+def _adjacent_sentence_pairs(tokenized: list[TokenizedSentence]):
+    """同じ段落の中で隣り合う2文を返す。空行・見出し・表などで区切られた2文は組にしない。
+
+    split_sentences_with_lines() はマスクされた行と空行を飛ばすので、リストの上で隣り合っていても
+    行番号が2以上離れていれば、間に段落の区切りか構造の行がある。
+    """
+    for a, b in zip(tokenized, tokenized[1:]):
+        if b.line - a.line <= 1:
+            yield a, b
+
+
+def _predicate_morphemes(morphemes: list) -> list:
+    """文末の記号と、説明の「のだ」「のです」「んです」を除いた形態素列を返す。"""
+    ms = _strip_trailing_symbols(morphemes)
+    if len(ms) >= 2 and ms[-1].normalized_form() in ("だ", "です") and ms[-2].surface() in ("の", "ん"):
+        ms = ms[:-2]
+    return ms
+
+
+def _ends_with_negation(morphemes: list) -> bool:
+    """文末の述語が打ち消し(〜ない/〜なかった/〜ません/〜ず)で終わるか。
+
+    「少ない」「危ない」のような形容詞そのもの、「しかない」「ほかない」、
+    「かもしれません」は打ち消しの主張ではないので外す。問いかけの「〜ないか」は
+    文末が助詞「か」になるので、ここには入らない。
+    """
+    ms = _predicate_morphemes(morphemes)
+    # 「〜ませんでした」「〜なかったです」の「でし」「た」「です」を外す
+    while ms and ms[-1].part_of_speech()[0] == "助動詞" and ms[-1].normalized_form() in ("た", "です"):
+        ms = ms[:-1]
+    if not ms:
+        return False
+    # 「しかない」「しかありません」「ほかない」は打ち消しの主張ではない
+    if any(m.surface() in ("しか", "ほか", "他") for m in ms[-4:]):
+        return False
+    last = ms[-1]
+    pos = last.part_of_speech()[0]
+    norm = last.normalized_form()
+    if pos == "助動詞" and norm in ("ない", "ず"):
+        pass
+    elif pos == "形容詞" and norm == "無い":
+        pass
+    else:
+        return False
+    span = "".join(m.surface() for m in ms[-6:])
+    return not any(x in span for x in ("かもしれ", "に違い", "ざるを"))
+
+
+# 順位を言う文(「次に多いのは」)と、接続の言い方(「というのは」「それというのは」)は外す
+_CLEFT_HEAD_EXCLUDE = ("次", "最も", "もっとも", "一番", "いちばん", "特に", "とくに", "もう一つ", "もうひとつ", "という", "と言う", "それ", "これ", "そう")
+_CLEFT_HEAD_MAX_CHARS = 8
+
+
+def _is_cleft_reveal(morphemes: list) -> bool:
+    """「増えたのは〜額だ」「選ぶのは部長だ」のように、短い述語を「のは」で受け、名詞で答えを出す文か。
+
+    「始めるのは難しいです」のように「のは」の後の述語が形容詞や動詞の文は、説明の文なので外す。
+    「のは」の前が長い節の文(「体言止めが一度もないのは〜」)も説明の文が多いので外す。
+    """
+    ms = _strip_leading_symbols(morphemes)
+    k = None
+    for i in range(1, len(ms) - 1):
+        if ms[i].surface() == "の" and ms[i].part_of_speech()[1] == "準体助詞" and ms[i + 1].surface() == "は":
+            k = i
+            break
+    if k is None:
+        return False
+    head = "".join(m.surface() for m in ms[:k])
+    if not head or len(head) > _CLEFT_HEAD_MAX_CHARS or "、" in head or head.startswith(_CLEFT_HEAD_EXCLUDE):
+        return False
+    before = ms[k - 1]
+    if before.part_of_speech()[0] not in ("動詞", "形容詞", "助動詞") and before.surface() != "な":
+        return False
+    rest = ms[k + 2:]
+    if rest and rest[0].surface() == "、":
+        rest = rest[1:]
+    # 答えの節は最初の読点まで(「〜額で、それが〜」なら「〜額で」まで)
+    for j, m in enumerate(rest):
+        if m.surface() == "、":
+            rest = rest[:j]
+            break
+    rest = _strip_trailing_symbols(rest)
+    # 文末の「だ」「です」「だった」「でした」「である」を外す(「である」の「ある」は動詞になる)
+    while rest and (
+        (rest[-1].part_of_speech()[0] == "助動詞" and rest[-1].normalized_form() in ("だ", "です", "た"))
+        or (rest[-1].part_of_speech()[0] == "動詞" and rest[-1].normalized_form() == "有る")
+    ):
+        rest = rest[:-1]
+    if rest and rest[-1].part_of_speech()[0] == "助詞" and rest[-1].surface() in ("だけ", "のみ", "で"):
+        rest = rest[:-1]
+    if not rest:
+        return False
+    last = rest[-1]
+    # 「危険です」「必要だ」のような形状詞にもなる名詞は評価の述語なので外す
+    if last.part_of_speech()[2] == "形状詞可能":
+        return False
+    return last.part_of_speech()[0] in ("名詞", "代名詞")
+
+
+def detect_negation_cleft_reveal(tokenized: list[TokenizedSentence]) -> list[Finding]:
+    """打ち消しの文の直後に「〜のは〜だ」の文を置き、答えを明かす2文の型を検出する。
+
+    「世帯年収はほとんど変わっていない。増えたのは低金利で銀行が貸せる額だ。」のように、前の文で
+    読み手の予想を打ち消し、次の文で答えを出す。英語の "It's not X. It's Y." に近い演出で、
+    「〜ではない。〜だ。」と違って打ち消しが事実の文に見えるため negation_repetition では拾えない。
+    1回でも演出として目立つので回数の閾値は設けない。
+    2026-12 の測定:corpus/human(青空文庫12本、web 93本)で0本。AI の文書での検出率は未測定。
+    """
+    findings = []
+    for a, b in _adjacent_sentence_pairs(tokenized):
+        if _ends_with_negation(a.morphemes) and _is_cleft_reveal(b.morphemes):
+            excerpt = (a.raw_text.strip() + "。" + b.raw_text.strip())[:80]
+            findings.append(Finding(
+                line=a.line, category="negation_cleft_reveal", excerpt=excerpt, severity="warn",
+                detail="打ち消しの文のすぐ後に「〜のは〜だ」の文を置き、答えを明かす形になっている。",
+                related_lines=sorted({a.line, b.line}),
+            ))
+    return findings
+
+
+_REPORTING_RE = re.compile(r"(?:によれば|によると|に言わせれば|からすれば)、")
+
+
+def _opens_with_hypothetical(ts: TokenizedSentence) -> bool:
+    """文頭の節が仮定の条件(〜なら、/〜れば、/〜たら、)で終わるか。
+
+    「窓を開けたら、鳥がいた」のように過去の出来事を述べる文と、「報道によれば、」のように
+    伝聞の出どころを示す文は外す。
+    """
+    text = ts.text.strip()
+    comma = text.find("、")
+    if comma <= 0 or comma > 32:
+        return False
+    head = text[:comma + 1]
+    if _REPORTING_RE.search(head) or not re.search(r"(?:なら|ならば|れば|たら|だったら)、$", head):
+        return False
+    pm = _predicate_morphemes(ts.morphemes)
+    return not (pm and pm[-1].normalized_form() == "た")
+
+
+def detect_conditional_pair(tokenized: list[TokenizedSentence]) -> list[Finding]:
+    """仮定の条件で始まる文が2つ続く箇所を検出する(実験的)。
+
+    「月に払える額が同じなら、〜。金利が戻れば、〜。」のように条件と結果を2組並べると、
+    英語の "If X, then Y." をそのまま訳したように硬く読めることがある。場合分けの説明では
+    書き出しをそろえるのが自然なこともあるので、直すかどうかは文脈で決める。
+    2026-12 の測定:corpus/human(青空文庫12本、web 93本)で1本(1.0%)、1か所。AI の文書での
+    検出率は未測定なので、実験的(--experimental のときだけ残す)にしている。
+    """
+    findings = []
+    for a, b in _adjacent_sentence_pairs(tokenized):
+        if _opens_with_hypothetical(a) and _opens_with_hypothetical(b):
+            excerpt = (a.raw_text.strip() + "。" + b.raw_text.strip())[:80]
+            findings.append(Finding(
+                line=a.line, category="conditional_pair", excerpt=excerpt, severity="info",
+                detail="仮定の条件(〜なら、/〜れば、/〜たら、)で始まる文が2つ続いている。",
+                related_lines=sorted({a.line, b.line}),
+            ))
+    return findings
+
+
 def detect_nominal_ending_and_paragraph_conjunctions(
     lines: list[tuple[int, str]],
     tokenized: list[TokenizedSentence],
@@ -2250,6 +2416,7 @@ EXPERIMENTAL_CATEGORIES: set[str] = {
     "paragraph_lead_conjunction",
     "repeated_syntax_template",
     "english_syntax_cleft_because",
+    "conditional_pair",
     "high_bullet_ratio",
     "boilerplate_heading",
     "numbered_phase_structure",
@@ -2268,6 +2435,8 @@ HINTS = {
     "wago_nominalization": "ふだん漢語で言う語を、和語の動詞の名詞化で書いたもの。直し方に挙げた漢語にする(「事実の確かめ」→「事実の確認」)。動詞のまま(「〜を確かめる」)なら自然なので、文を動詞の形に戻してもよい",
     "antithesis_repetition": "読み手の誤解を正している対比だけを残し、ほかは肯定文に直す。対比の後半だけで意味が通らないものは言い換えにすぎない",
     "negation_repetition": "事実や注意としての打ち消し(「必須ではありません」「預金保険の対象ではありません」)は残す。誰も言っていない思い込みを先回りして打ち消す文(「〜するだけで自動的に〜わけではない」)は、文ごと削り、次の文の中身を残す。「AはBではない。Cだ。」は、打ち消しを削り、主語を肯定の文につなぐ(「AはCだ。」)。新しい言葉は足さない",
+    "negation_cleft_reveal": "打ち消しの文と答えの文を、関係を書いた1文にまとめる(「世帯年収はほとんど変わっていない。増えたのは低金利で銀行が貸せる額だ。」→「世帯年収はほぼ横ばいのまま、低金利で銀行が貸せる額は増えた。」)。打ち消しが読み手の誤解を正す事実なら打ち消しは残し、次の文を「AはBだ」の平叙文にする。元にない事実や言葉は足さない",
+    "conditional_pair": "条件と結果の関係が読み取りやすいか確かめる。出来事の順に書くほうが分かりやすければ文を組み直す(「月に払える額が同じなら、金利が下がった分は土地の値段に乗る。金利が戻れば、その値段で買った人が取り残される。」→「月に払える額が同じまま金利が下がると、その分は土地の値段に乗る。その値段で買った人は、金利が戻ると取り残される。」)。場合分けを説明するときは、書き出しをそろえてよい",
     "low_sentence_variance": "新しく書くときは、内容のまとまりに合わせて文を分けたりつないだりする。既存の文書を直すときは、これだけを理由に文を変えない。リズムのためだけに短い文を差し込まない",
     "low_burstiness": "新しく書くときは、内容のまとまりに合わせて文を分けたりつないだりする。既存の文書を直すときは、これだけを理由に文を変えない。リズムのためだけに短い文を差し込まない",
     "high_length_autocorrelation": "新しく書くときは、内容のまとまりに合わせて文を分けたりつないだりする。既存の文書を直すときは、これだけを理由に文を変えない。リズムのためだけに短い文を差し込まない",
@@ -2356,6 +2525,8 @@ def run_lint(
     findings += nominal_and_conj_findings
     findings += detect_inanimate_subject_morph(tokenized)
     findings += detect_wago_nominalization(tokenized)
+    findings += detect_negation_cleft_reveal(tokenized)
+    findings += detect_conditional_pair(tokenized)
     # nested_attributive はコーパス校正で削除済み（上のコメント参照）。
 
     rhythm_findings, rhythm_stats = detect_rhythm_statistics(tokenized)

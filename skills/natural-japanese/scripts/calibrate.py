@@ -209,6 +209,8 @@ def run_full_lint(mod, prepared: PreparedDoc) -> None:
     findings += nominal_and_conj_findings
     findings += mod.detect_translationese_morph(prepared.tokenized)
     findings += mod.detect_inanimate_subject_morph(prepared.tokenized)
+    findings += mod.detect_negation_cleft_reveal(prepared.tokenized)
+    findings += mod.detect_conditional_pair(prepared.tokenized)
     # nested_attributive は 2026-07 コーパス校正で削除済み（弁別力なし）。
 
     rhythm_findings, rhythm_stats = mod.detect_rhythm_statistics(prepared.tokenized)
@@ -248,6 +250,8 @@ ALL_CATEGORIES = [
     "forbidden_phrase",
     "translationese",
     "translationese_morph",
+    "negation_cleft_reveal",
+    "conditional_pair",
     "antithesis_repetition",
     "low_sentence_variance",
     "english_syntax_inanimate_subject",
